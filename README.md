@@ -68,6 +68,10 @@ Proof: `tcpdump -Q in -i eth0` on leaf2 showed host1's own ARP request coming *i
 
 Fix: `scripts/fix-hairpin.sh` turns hairpin off on the lab's bridge ports. It runs at startup and again after the failover test restarts a spine. The same thing happens on real fabrics when an access port is looped: this is why EVPN fabrics need storm control and loop protection at the edge.
 
+## Lab report
+
+Full write-up with build steps, test results and the troubleshooting log: [docs/LAB_REPORT.pdf](docs/LAB_REPORT.pdf)
+
 ## Files
 
 ```

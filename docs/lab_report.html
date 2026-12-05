@@ -1,0 +1,148 @@
+<!DOCTYPE html><html><head><meta charset="utf-8"><title>EVPN/VXLAN Fabric Lab Report</title>
+<style>
+@page{size:A4;margin:16mm 16mm 16mm 16mm}
+body{font-family:Arial,Helvetica,sans-serif;font-size:10pt;line-height:1.42;color:#1d2433}
+h1{font-size:19pt;margin:0 0 2pt;color:#0a1650}
+.sub{color:#555;margin-bottom:10pt}
+h2{font-size:12.5pt;color:#0a1650;border-bottom:1.5pt solid #ff6a4d;padding-bottom:2pt;margin:16pt 0 6pt;page-break-after:avoid}
+h3{font-size:10.5pt;margin:10pt 0 3pt;page-break-after:avoid}
+table{border-collapse:collapse;width:100%;margin:4pt 0 8pt;page-break-inside:avoid}
+th,td{border:0.6pt solid #c9cfdb;padding:3.5pt 5pt;text-align:left;vertical-align:top}
+th{background:#eef1f7}
+pre,code{font-family:Menlo,Consolas,monospace;font-size:8.4pt}
+pre{background:#f5f6f9;border:0.6pt solid #dde1ea;padding:6pt 8pt;white-space:pre-wrap;page-break-inside:avoid;margin:4pt 0 8pt}
+.box{border-left:3pt solid #ff6a4d;background:#fff5f2;padding:6pt 9pt;margin:6pt 0;page-break-inside:avoid}
+.ok{color:#18794e;font-weight:bold}.bad{color:#b42318;font-weight:bold}
+ol,ul{margin:3pt 0 6pt 16pt;padding:0}li{margin:1.5pt 0}
+.issue{page-break-inside:avoid;margin-bottom:6pt}
+</style></head><body>
+<h1>EVPN/VXLAN Fabric Lab Report</h1>
+<div class="sub">Princewill Agbodike &middot; 5 December 2026 &middot; github.com/princewillsmith/evpn-vxlan-fabric-lab</div>
+
+<h2>1. Why this lab</h2>
+<p>NVIDIA's Senior QA SW Engineer, Networking role tests Ethernet switches. It asks for BGP/EVPN, VXLAN, OSPF and test automation in Python and Bash. This lab builds a small data center fabric with those protocols and tests it the way a switch QA team would: functional tests, negative tests and failover tests, with bugs traced to their root cause.</p>
+
+<h2>2. Topology and design</h2>
+<pre>
+          spine1 (RR)          spine2 (RR)
+          10.0.0.1             10.0.0.2
+             |     \          /     |
+             |      \        /      |
+           leaf1 (VTEP)      leaf2 (VTEP)
+           10.0.0.11         10.0.0.12
+              |                   |
+            host1               host2
+       10.10.10.101/24     10.10.10.102/24
+        &lt;-------- VNI 10010: one Layer 2 segment --------&gt;
+</pre>
+<table>
+<tr><th>Layer</th><th>Design</th><th>Why</th></tr>
+<tr><td>Underlay</td><td>OSPF area 0, point-to-point links, hello 1 s, dead 3 s</td><td>Loopback reachability for the VTEPs, fast failure detection, ECMP over both spines</td></tr>
+<tr><td>Overlay</td><td>iBGP AS 65000, address family l2vpn evpn, spines as route reflectors</td><td>Leaves don't need a full mesh. Each leaf peers only with the two spines</td></tr>
+<tr><td>Data plane</td><td>Linux VXLAN on UDP 4789, VNI 10010 bridged to the host port (br10)</td><td>Stretches one L2 segment across the L3 fabric</td></tr>
+<tr><td>BUM traffic</td><td>Head-end replication from EVPN Type-3 (IMET) routes</td><td>No multicast is needed in the underlay</td></tr>
+<tr><td>MTU</td><td>Hosts at 1450 bytes, underlay at 1500</td><td>Leaves room for the 50-byte VXLAN header</td></tr>
+<tr><td>Software</td><td>FRRouting 10.1.1, Alpine hosts, Docker Compose</td><td>Runs on a laptop (M1, 8 GB)</td></tr>
+</table>
+
+<h2>3. How it was built</h2>
+<ol>
+<li><b>Topology in Docker Compose.</b> Each fabric link is its own small Docker network (a /29). The hosts use access networks.</li>
+<li><b>Config built per node at startup</b> (scripts/frr-start.sh). Docker does not keep interface names in a fixed order, so the script finds each interface by its IP: 172.30.x.x is a fabric link and the access subnet is the host port. It then writes the FRR config for the node's role.</li>
+<li><b>VTEP setup on the leaves:</b> loopback /32, then a bridge br10, a VXLAN device (VNI 10010, local = loopback, nolearning), and the host port added to br10. FRR's <code>advertise-all-vni</code> turns the bridge MAC table into EVPN routes.</li>
+<li><b>Hosts</b> (scripts/host-start.sh) move onto 10.10.10.0/24 with MTU 1450. They use a small image with iputils, which can set the Don't Fragment bit, and tcpdump.</li>
+<li><b>Python test suite</b> (tests/). It runs vtysh JSON commands through docker exec and polls until the fabric converges. It uses the standard library only, so nothing extra needs installing, and it also runs under pytest.</li>
+</ol>
+<p>Key leaf commands:</p>
+<pre>ip link add br10 type bridge
+ip link add vxlan10 type vxlan id 10010 local 10.0.0.11 dstport 4789 nolearning
+ip link set vxlan10 master br10
+ip link set vxlan10 type bridge_slave neigh_suppress off learning off
+ip link set eth0 master br10
+
+router bgp 65000
+ neighbor FABRIC peer-group
+ neighbor FABRIC remote-as 65000
+ neighbor FABRIC update-source lo
+ address-family l2vpn evpn
+  neighbor FABRIC activate
+  advertise-all-vni</pre>
+
+<h2>4. Test plan and results</h2>
+<table>
+<tr><th>Group</th><th>Test</th><th>Pass condition</th><th>Result</th></tr>
+<tr><td rowspan="3">Underlay</td><td>OSPF adjacencies</td><td>Every switch has 2 Full neighbours</td><td class="ok">PASS</td></tr>
+<tr><td>Loopback reachability</td><td>Each leaf pings all 4 loopbacks</td><td class="ok">PASS</td></tr>
+<tr><td>ECMP</td><td>2 equal-cost next hops to the remote VTEP</td><td class="ok">PASS</td></tr>
+<tr><td rowspan="4">Overlay</td><td>EVPN sessions</td><td>All iBGP EVPN sessions Established</td><td class="ok">PASS</td></tr>
+<tr><td>Remote VTEP (Type-3)</td><td>VNI 10010 lists the other leaf</td><td class="ok">PASS</td></tr>
+<tr><td>MAC routes (Type-2)</td><td>leaf1 holds local and remote MACs</td><td class="ok">PASS</td></tr>
+<tr><td>Host to host</td><td>host1 and host2 ping over VXLAN</td><td class="ok">PASS</td></tr>
+<tr><td rowspan="2">MTU</td><td>Full-size frame</td><td>1422-byte payload with DF set gets through</td><td class="ok">PASS</td></tr>
+<tr><td>Oversize (negative)</td><td>1500-byte payload with DF is refused</td><td class="ok">PASS</td></tr>
+<tr><td>Failover</td><td>Spine failure</td><td>Stop spine1: traffic flows via spine2, leaf1 keeps 1 EVPN session, spine1 rejoins</td><td class="ok">PASS</td></tr>
+</table>
+<p><b>Final result:</b> 10 of 10 tests passed on two runs in a row, about 33 seconds per run.</p>
+
+<h2>5. Troubleshooting log</h2>
+<p>The first full test run failed. These are the problems found, in order, with how each was proven and fixed.</p>
+
+<div class="issue"><h3>Issue 1: OSPF never formed (0 neighbours)</h3>
+<table>
+<tr><th style="width:22%">Symptom</th><td>FRR config loaded, OSPF interfaces up as point-to-point and sending hellos, but the neighbour count stayed at 0. BGP stayed Active.</td></tr>
+<tr><th>Checks</th><td><code>show ip ospf interface eth1</code>: hellos sent, nothing received. A unicast ping between the link IPs worked, so Layer 2 and IP were fine and only multicast was failing.</td></tr>
+<tr><th>Root cause</th><td>The links were Docker <b>internal</b> networks. Docker filters traffic on them whose source or destination is outside the subnet. OSPF hellos go to 224.0.0.5, and VXLAN traffic uses the 10.0.0.x loopbacks, so both were dropped.</td></tr>
+<tr><th>Fix</th><td>Removed <code>internal: true</code> from the fabric networks. OSPF went Full on all links within seconds, and EVPN sessions came up.</td></tr>
+</table></div>
+
+<div class="issue"><h3>Issue 2: broadcast storm in the VXLAN tunnel (the main bug)</h3>
+<table>
+<tr><th style="width:22%">Symptom</th><td>host1 could not reach host2: ARP stayed INCOMPLETE. The control plane looked healthy: OSPF Full, EVPN Established, Type-2 and Type-3 routes present, head-end replication entries installed.</td></tr>
+<tr><th>Step 1: measure</th><td>Read the VXLAN interface counters before and after one ping. With the lab idle: <b>0 packets</b>. After one ping: <b>about 500,000 packets in 3 seconds</b>, and still climbing after the ping stopped. A self-sustaining loop means a storm.</td></tr>
+<tr><th>Step 2: capture</th><td>The leaf image had no tcpdump, so a tcpdump container was attached to leaf2's network namespace (<code>--net container:evpn-leaf2-1</code>). The same ARP request from host1 repeated thousands of times.</td></tr>
+<tr><th>Step 3: outer headers</th><td><code>tcpdump -v udp port 4789</code> on leaf2 showed each encapsulated ARP arriving with TTL 63 (from leaf1 via a spine), and leaf2 at once sending a <b>new</b> encapsulation with TTL 64. So leaf2 itself was flooding the frame back into the tunnel, even though bridge split horizon should stop that.</td></tr>
+<tr><th>Step 4: direction</th><td><code>tcpdump -Q in -i eth0 arp</code> on leaf2's access port showed host1's own ARP request coming <b>in</b> on the access port. host1 sits behind leaf1, so that frame should only ever leave this port.</td></tr>
+<tr><th>Root cause</th><td>Docker Desktop turns on <b>hairpin mode</b> on its bridge ports (12 ports had hairpin on). leaf2 flooded the ARP out of its access port, and the Docker bridge sent it straight back. The frame now came in on the access port, not the VXLAN port, so split horizon didn't apply and leaf2 flooded it into the tunnel again. leaf1 did the same, so the frame looped and multiplied.</td></tr>
+<tr><th>Fix</th><td>scripts/fix-hairpin.sh turns hairpin off on every port of the lab's bridges, through a privileged helper container in the Docker VM. It runs at startup. A clean restart was needed, because the storm had left host1's MAC learned on the wrong leaf.</td></tr>
+<tr><th>Proof</th><td>Storm counter back to 0. Ping works. A capture shows one echo request in and one echo reply out over VNI 10010.</td></tr>
+</table>
+<div class="box"><b>Real-world link:</b> the same thing happens on a production fabric when an access port is looped, for example a cable between two host ports or a misbehaving hypervisor vSwitch. This is why EVPN fabrics use storm control, BPDU guard and loop protection on edge ports, and EVPN MAC-mobility duplicate detection.</div></div>
+
+<div class="issue"><h3>Issue 3: the start script quit early</h3>
+<table>
+<tr><th style="width:22%">Symptom</th><td>up.sh printed "Waiting for EVPN sessions..." and then stopped, with no "ready" or "failed" message.</td></tr>
+<tr><th>Root cause</th><td>The script runs with <code>set -e</code>. <code>grep -c</code> returns exit code 1 when it counts zero matches, and that killed the script on the first poll, before BGP was up.</td></tr>
+<tr><th>Fix</th><td>Rewrote the readiness check: count Established EVPN peers with awk (with <code>|| true</code>) and also require a real host1 to host2 ping before printing "Fabric ready".</td></tr>
+</table></div>
+
+<div class="issue"><h3>Issue 4: tests ran before the fabric converged</h3>
+<table>
+<tr><th style="width:22%">Symptom</th><td>The ECMP test failed with a KeyError for the 10.0.0.12/32 route, and the ping tests were flaky.</td></tr>
+<tr><th>Root cause</th><td>The previous failover test had just restarted spine1, so routes were still converging. A restarted container also gets new bridge ports with hairpin turned back on.</td></tr>
+<tr><th>Fix</th><td>The tests poll with a timeout (wait_for) instead of failing on the first read. The failover test re-runs fix-hairpin.sh after it restarts spine1, then waits for both EVPN sessions before the final ping.</td></tr>
+</table></div>
+
+<h2>6. How to run it</h2>
+<pre>git clone https://github.com/princewillsmith/evpn-vxlan-fabric-lab
+cd evpn-vxlan-fabric-lab
+./scripts/up.sh                            # start, fix hairpin, wait until ready
+python3 -m unittest -v tests.test_fabric   # 10 tests
+./scripts/down.sh                          # clean up</pre>
+<p>Useful show commands: <code>show ip ospf neighbor</code>, <code>show bgp l2vpn evpn summary</code>, <code>show evpn vni 10010</code>, <code>show evpn mac vni 10010</code>, <code>show bgp l2vpn evpn route type multicast</code>, <code>bridge fdb show dev vxlan10</code>.</p>
+
+<h2>7. Interview talking points</h2>
+<ul>
+<li>"I built an EVPN/VXLAN leaf-spine fabric with an OSPF underlay and spine route reflectors. Then I wrote a Python regression suite for it."</li>
+<li>"The tests cover the control plane, the data plane, a negative MTU case and spine failover."</li>
+<li>"The best part was a bug. The control plane was perfect, but hosts could not ping. The counters showed a storm. tcpdump showed the leaf re-encapsulating its own flooded ARP. The cause was hairpin mode reflecting frames back into the access port."</li>
+<li>"In production, that's a looped edge port. It's why we use storm control and loop protection at the edge."</li>
+</ul>
+
+<h2>8. Next steps</h2>
+<ul>
+<li>Multicast: add PIM and IGMP, then replace head-end replication with a multicast underlay.</li>
+<li>Layer 3 VNI with symmetric IRB (EVPN Type-5 routes) for routing between subnets.</li>
+<li>QoS concepts for AI fabrics: PFC, ECN and RoCE (theory and config study).</li>
+<li>A CI run of the test suite on every commit.</li>
+</ul>
+</body></html>
