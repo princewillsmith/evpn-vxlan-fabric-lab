@@ -1,5 +1,7 @@
 # EVPN/VXLAN Fabric Lab with Automated Tests
 
+[![fabric-tests](https://github.com/princewillsmith/evpn-vxlan-fabric-lab/actions/workflows/fabric-tests.yml/badge.svg)](https://github.com/princewillsmith/evpn-vxlan-fabric-lab/actions/workflows/fabric-tests.yml)
+
 A leaf-spine data center fabric in Docker, plus a Python test suite that checks it the way a switch QA team would: functional, negative and failover tests.
 
 ## Topology
@@ -51,7 +53,11 @@ python3 -m unittest -v tests.test_fabric     # run the tests (pytest also works)
 | | `test_oversize_frame_blocked` | Negative test: an oversized DF packet is refused, not silently fragmented |
 | Failover | `test_spine_failure_keeps_traffic` | Stop spine1: traffic keeps flowing via spine2, leaf1 drops to one EVPN session, spine1 rejoins cleanly |
 
-Last run: 10 tests, all passing, run twice in a row.
+Last local run: 10 tests, all passing, run twice in a row.
+
+## Continuous integration
+
+GitHub Actions (`.github/workflows/fabric-tests.yml`) builds the whole fabric on every push and pull request, runs the suite with pytest, publishes a JUnit report as an artifact, and dumps OSPF/EVPN state if anything fails.
 
 ## Bug found while building it: broadcast storm
 

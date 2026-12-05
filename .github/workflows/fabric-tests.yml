@@ -1,0 +1,48 @@
+name: fabric-tests
+
+# Builds the EVPN/VXLAN fabric on every push and pull request, runs the
+# regression suite, and publishes a JUnit report.
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install pytest
+        run: pip install pytest
+
+      - name: Start the fabric
+        run: ./scripts/up.sh
+
+      - name: Run the regression suite
+        run: python -m pytest -v tests/ --junitxml=test-results.xml
+
+      - name: Fabric state on failure
+        if: failure()
+        run: |
+          for n in leaf1 leaf2 spine1 spine2; do
+            echo "===== $n"
+            docker exec evpn-$n-1 vtysh -c 'show ip ospf neighbor' -c 'show bgp l2vpn evpn summary' -c 'show evpn vni' || true
+          done
+          docker compose -p evpn logs --tail 50
+
+      - name: Upload test report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: junit-report
+          path: test-results.xml
+
+      - name: Stop the fabric
+        if: always()
+        run: ./scripts/down.sh
