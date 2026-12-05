@@ -17,7 +17,7 @@ ol,ul{margin:3pt 0 6pt 16pt;padding:0}li{margin:1.5pt 0}
 .issue{page-break-inside:avoid;margin-bottom:6pt}
 </style></head><body>
 <h1>EVPN/VXLAN Fabric Lab Report</h1>
-<div class="sub">Princewill Agbodike &middot; 5 December 2026 &middot; github.com/princewillsmith/evpn-vxlan-fabric-lab</div>
+<div class="sub">Princewill Agbodike &middot; 5 December 2026 (updated with CI) &middot; github.com/princewillsmith/evpn-vxlan-fabric-lab</div>
 
 <h2>1. Why this lab</h2>
 <p>NVIDIA's Senior QA SW Engineer, Networking role tests Ethernet switches. It asks for BGP/EVPN, VXLAN, OSPF and test automation in Python and Bash. This lab builds a small data center fabric with those protocols and tests it the way a switch QA team would: functional tests, negative tests and failover tests, with bugs traced to their root cause.</p>
@@ -51,7 +51,8 @@ ol,ul{margin:3pt 0 6pt 16pt;padding:0}li{margin:1.5pt 0}
 <li><b>Config built per node at startup</b> (scripts/frr-start.sh). Docker does not keep interface names in a fixed order, so the script finds each interface by its IP: 172.30.x.x is a fabric link and the access subnet is the host port. It then writes the FRR config for the node's role.</li>
 <li><b>VTEP setup on the leaves:</b> loopback /32, then a bridge br10, a VXLAN device (VNI 10010, local = loopback, nolearning), and the host port added to br10. FRR's <code>advertise-all-vni</code> turns the bridge MAC table into EVPN routes.</li>
 <li><b>Hosts</b> (scripts/host-start.sh) move onto 10.10.10.0/24 with MTU 1450. They use a small image with iputils, which can set the Don't Fragment bit, and tcpdump.</li>
-<li><b>Python test suite</b> (tests/). It runs vtysh JSON commands through docker exec and polls until the fabric converges. It uses the standard library only, so nothing extra needs installing, and it also runs under pytest.</li>
+<li><b>Python test suite</b> (tests/). It runs vtysh JSON commands through docker exec and polls until the fabric converges. It uses the standard library only, so nothing extra needs installing locally. In CI it runs under pytest.</li>
+<li><b>CI pipeline</b> (.github/workflows/fabric-tests.yml). GitHub Actions builds the whole fabric and runs the suite on every push and pull request.</li>
 </ol>
 <p>Key leaf commands:</p>
 <pre>ip link add br10 type bridge
@@ -82,7 +83,7 @@ router bgp 65000
 <tr><td>Oversize (negative)</td><td>1500-byte payload with DF is refused</td><td class="ok">PASS</td></tr>
 <tr><td>Failover</td><td>Spine failure</td><td>Stop spine1: traffic flows via spine2, leaf1 keeps 1 EVPN session, spine1 rejoins</td><td class="ok">PASS</td></tr>
 </table>
-<p><b>Final result:</b> 10 of 10 tests passed on two runs in a row, about 33 seconds per run.</p>
+<p><b>Final result:</b> 10 of 10 tests passed locally on two runs in a row, about 33 seconds per run. They also passed in CI on the first run, in 39.5 seconds.</p>
 
 <h2>5. Troubleshooting log</h2>
 <p>The first full test run failed. These are the problems found, in order, with how each was proven and fixed.</p>
@@ -122,27 +123,42 @@ router bgp 65000
 <tr><th>Fix</th><td>The tests poll with a timeout (wait_for) instead of failing on the first read. The failover test re-runs fix-hairpin.sh after it restarts spine1, then waits for both EVPN sessions before the final ping.</td></tr>
 </table></div>
 
-<h2>6. How to run it</h2>
+<h2>6. Continuous integration</h2>
+<p>A lab only proves something if it still works tomorrow. So the test suite runs automatically on GitHub Actions, on every push and every pull request.</p>
+<table>
+<tr><th style="width:5%">#</th><th style="width:30%">Step</th><th>What it does</th></tr>
+<tr><td>1</td><td>Checkout and Python 3.12</td><td>Gets the code on a fresh Ubuntu runner and installs pytest</td></tr>
+<tr><td>2</td><td>Start the fabric</td><td>Runs <code>./scripts/up.sh</code>: builds the 6 containers, turns hairpin off, and waits until EVPN is up and host1 reaches host2</td></tr>
+<tr><td>3</td><td>Run the regression suite</td><td><code>pytest -v tests/ --junitxml=test-results.xml</code></td></tr>
+<tr><td>4</td><td>Fabric state on failure</td><td>Only runs if a test fails. Dumps OSPF neighbours, EVPN sessions, VNI state and container logs, so a failure can be debugged from the CI log alone</td></tr>
+<tr><td>5</td><td>Upload test report</td><td>Saves the JUnit XML report as a build artifact, pass or fail</td></tr>
+<tr><td>6</td><td>Stop the fabric</td><td>Always runs <code>./scripts/down.sh</code> to clean up</td></tr>
+</table>
+<p><b>First CI run (5 Dec 2026):</b> every step was green and 10 of 10 tests passed in 39.5 seconds (run 47535093034). The README shows a live status badge.</p>
+<div class="box"><b>Why the hairpin fix mattered here:</b> the CI runner is a plain Linux VM, not Docker Desktop, and the same start script worked there unchanged. Writing the fix as a script that runs at startup, instead of a one-off manual command, is what made the lab repeatable on a different machine.</div>
+
+<h2>7. How to run it</h2>
 <pre>git clone https://github.com/princewillsmith/evpn-vxlan-fabric-lab
 cd evpn-vxlan-fabric-lab
 ./scripts/up.sh                            # start, fix hairpin, wait until ready
-python3 -m unittest -v tests.test_fabric   # 10 tests
+python3 -m unittest -v tests.test_fabric   # 10 tests (or: python3 -m pytest -v tests/)
 ./scripts/down.sh                          # clean up</pre>
 <p>Useful show commands: <code>show ip ospf neighbor</code>, <code>show bgp l2vpn evpn summary</code>, <code>show evpn vni 10010</code>, <code>show evpn mac vni 10010</code>, <code>show bgp l2vpn evpn route type multicast</code>, <code>bridge fdb show dev vxlan10</code>.</p>
 
-<h2>7. Interview talking points</h2>
+<h2>8. Interview talking points</h2>
 <ul>
 <li>"I built an EVPN/VXLAN leaf-spine fabric with an OSPF underlay and spine route reflectors. Then I wrote a Python regression suite for it."</li>
 <li>"The tests cover the control plane, the data plane, a negative MTU case and spine failover."</li>
+<li>"Then I put it in CI. GitHub Actions builds the fabric and runs the suite on every push, saves a JUnit report, and dumps the routing state if anything fails."</li>
 <li>"The best part was a bug. The control plane was perfect, but hosts could not ping. The counters showed a storm. tcpdump showed the leaf re-encapsulating its own flooded ARP. The cause was hairpin mode reflecting frames back into the access port."</li>
 <li>"In production, that's a looped edge port. It's why we use storm control and loop protection at the edge."</li>
 </ul>
 
-<h2>8. Next steps</h2>
+<h2>9. Next steps</h2>
 <ul>
 <li>Multicast: add PIM and IGMP, then replace head-end replication with a multicast underlay.</li>
 <li>Layer 3 VNI with symmetric IRB (EVPN Type-5 routes) for routing between subnets.</li>
 <li>QoS concepts for AI fabrics: PFC, ECN and RoCE (theory and config study).</li>
-<li>A CI run of the test suite on every commit.</li>
+<li>Publish the JUnit results as a test-report page in CI (for example with Allure).</li>
 </ul>
 </body></html>

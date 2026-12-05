@@ -76,7 +76,7 @@ Fix: `scripts/fix-hairpin.sh` turns hairpin off on the lab's bridge ports. It ru
 
 ## Lab report
 
-Full write-up with build steps, test results and the troubleshooting log: [docs/LAB_REPORT.pdf](docs/LAB_REPORT.pdf)
+Full write-up with build steps, test results, the troubleshooting log and the CI pipeline: [docs/LAB_REPORT.pdf](docs/LAB_REPORT.pdf)
 
 ## Files
 
@@ -87,4 +87,6 @@ scripts/host-start.sh  puts hosts on the shared segment at MTU 1450
 scripts/fix-hairpin.sh the storm fix
 tests/fabric.py        helpers: docker exec, vtysh JSON, ping, wait-for-convergence
 tests/test_fabric.py   the test suite
+.github/workflows/fabric-tests.yml   CI: build the fabric and run the suite on every push
+docs/LAB_REPORT.pdf    full lab report with the troubleshooting log and CI
 ```
