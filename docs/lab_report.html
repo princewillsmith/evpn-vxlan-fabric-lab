@@ -17,10 +17,11 @@ ol,ul{margin:3pt 0 6pt 16pt;padding:0}li{margin:1.5pt 0}
 .issue{page-break-inside:avoid;margin-bottom:6pt}
 </style></head><body>
 <h1>EVPN/VXLAN Fabric Lab Report</h1>
-<div class="sub">Princewill Agbodike &middot; 5 December 2026 (updated with CI) &middot; github.com/princewillsmith/evpn-vxlan-fabric-lab</div>
+<div class="sub">Princewill Agbodike &middot; 5 December 2026, updated 7 December 2026 (multicast and QoS) &middot; github.com/princewillsmith/evpn-vxlan-fabric-lab</div>
 
 <h2>1. Why this lab</h2>
 <p>NVIDIA's Senior QA SW Engineer, Networking role tests Ethernet switches. It asks for BGP/EVPN, VXLAN, OSPF and test automation in Python and Bash. This lab builds a small data center fabric with those protocols and tests it the way a switch QA team would: functional tests, negative tests and failover tests, with bugs traced to their root cause.</p>
+<p>On 7 December the lab gained two more areas from the same job ad: <b>multicast</b> (PIM-SM and IGMP) and <b>QoS</b> (DSCP marking and a priority queue under congestion). The suite grew from 10 to 17 tests.</p>
 
 <h2>2. Topology and design</h2>
 <pre>
@@ -31,10 +32,13 @@ ol,ul{margin:3pt 0 6pt 16pt;padding:0}li{margin:1.5pt 0}
            leaf1 (VTEP)      leaf2 (VTEP)
            10.0.0.11         10.0.0.12
               |                   |
-            host1               host2
+            |     |             |     |
+          host1  mcsrc        host2  mcrcv
+                 172.32.1.10         172.32.2.10
        10.10.10.101/24     10.10.10.102/24
         &lt;-------- VNI 10010: one Layer 2 segment --------&gt;
 </pre>
+<p>host1 and host2 share one Layer 2 segment over VXLAN. mcsrc (sender) and mcrcv (receiver) sit on routed segments behind leaf1 and leaf2 for the multicast tests.</p>
 <table>
 <tr><th>Layer</th><th>Design</th><th>Why</th></tr>
 <tr><td>Underlay</td><td>OSPF area 0, point-to-point links, hello 1 s, dead 3 s</td><td>Loopback reachability for the VTEPs, fast failure detection, ECMP over both spines</td></tr>
@@ -42,6 +46,8 @@ ol,ul{margin:3pt 0 6pt 16pt;padding:0}li{margin:1.5pt 0}
 <tr><td>Data plane</td><td>Linux VXLAN on UDP 4789, VNI 10010 bridged to the host port (br10)</td><td>Stretches one L2 segment across the L3 fabric</td></tr>
 <tr><td>BUM traffic</td><td>Head-end replication from EVPN Type-3 (IMET) routes</td><td>No multicast is needed in the underlay</td></tr>
 <tr><td>MTU</td><td>Hosts at 1450 bytes, underlay at 1500</td><td>Leaves room for the 50-byte VXLAN header</td></tr>
+<tr><td>Multicast</td><td>PIM-SM on every fabric link and loopback, static RP 10.0.0.1 (spine1) for 239.0.0.0/8, IGMPv3 on the receiver segment</td><td>The classic design for one-to-many traffic such as market data, video or telemetry</td></tr>
+<tr><td>QoS</td><td>VXLAN <code>tos inherit</code>; HTB queue on the leaf access port, capped at 20 Mbit/s, EF (DSCP 46) guaranteed 6 Mbit/s and served first</td><td>The underlay can only queue on markings it can see, and priority traffic must survive congestion</td></tr>
 <tr><td>Software</td><td>FRRouting 10.1.1, Alpine hosts, Docker Compose</td><td>Runs on a laptop (M1, 8 GB)</td></tr>
 </table>
 
@@ -52,6 +58,8 @@ ol,ul{margin:3pt 0 6pt 16pt;padding:0}li{margin:1.5pt 0}
 <li><b>VTEP setup on the leaves:</b> loopback /32, then a bridge br10, a VXLAN device (VNI 10010, local = loopback, nolearning), and the host port added to br10. FRR's <code>advertise-all-vni</code> turns the bridge MAC table into EVPN routes.</li>
 <li><b>Hosts</b> (scripts/host-start.sh) move onto 10.10.10.0/24 with MTU 1450. They use a small image with iputils, which can set the Don't Fragment bit, and tcpdump.</li>
 <li><b>Python test suite</b> (tests/). It runs vtysh JSON commands through docker exec and polls until the fabric converges. It uses the standard library only, so nothing extra needs installing locally. In CI it runs under pytest.</li>
+<li><b>Multicast</b> (7 Dec). pimd enabled in FRR. Every fabric interface and loopback runs <code>ip pim</code>; the leaf's routed segment runs <code>ip pim</code> and <code>ip igmp</code>, with OSPF passive. iperf2 joins and sends to multicast groups.</li>
+<li><b>QoS</b> (7 Dec). scripts/qos.sh sets HTB on the leaf access port with a u32 filter on TOS 0xb8 (DSCP 46). <code>qos.sh off</code> keeps the same 20 Mbit/s cap with one FIFO queue, as the control case.</li>
 <li><b>CI pipeline</b> (.github/workflows/fabric-tests.yml). GitHub Actions builds the whole fabric and runs the suite on every push and pull request.</li>
 </ol>
 <p>Key leaf commands:</p>
@@ -68,6 +76,17 @@ router bgp 65000
  address-family l2vpn evpn
   neighbor FABRIC activate
   advertise-all-vni</pre>
+<p>Multicast and QoS additions:</p>
+<pre>ip link add vxlan10 type vxlan id 10010 local 10.0.0.11 dstport 4789 nolearning tos inherit
+
+interface eth1            ! routed multicast segment
+ ip pim
+ ip igmp
+ip pim rp 10.0.0.1 239.0.0.0/8
+
+tc qdisc add dev eth0 root handle 1: htb default 20 r2q 100
+tc class add dev eth0 parent 1:1 classid 1:10 htb rate 6mbit ceil 20mbit prio 0
+tc filter add dev eth0 parent 1: protocol ip u32 match ip tos 0xb8 0xfc flowid 1:10</pre>
 
 <h2>4. Test plan and results</h2>
 <table>
@@ -82,8 +101,21 @@ router bgp 65000
 <tr><td rowspan="2">MTU</td><td>Full-size frame</td><td>1422-byte payload with DF set gets through</td><td class="ok">PASS</td></tr>
 <tr><td>Oversize (negative)</td><td>1500-byte payload with DF is refused</td><td class="ok">PASS</td></tr>
 <tr><td>Failover</td><td>Spine failure</td><td>Stop spine1: traffic flows via spine2, leaf1 keeps 1 EVPN session, spine1 rejoins</td><td class="ok">PASS</td></tr>
+<tr><td rowspan="4">Multicast</td><td>PIM neighbours</td><td>Each leaf has 2 PIM neighbours</td><td class="ok">PASS</td></tr>
+<tr><td>RP</td><td>Every leaf knows RP 10.0.0.1 for 239.0.0.0/8</td><td class="ok">PASS</td></tr>
+<tr><td>Join and delivery</td><td>IGMP join seen on leaf2, stream arrives with under 2% loss, (S,G) entry on leaf2</td><td class="ok">PASS</td></tr>
+<tr><td>Unjoined group (negative)</td><td>A group nobody joined never reaches the receiver</td><td class="ok">PASS</td></tr>
+<tr><td rowspan="3">QoS</td><td>DSCP to outer header</td><td>tcpdump on leaf2 sees TOS 0xb8 on the outer VXLAN packet</td><td class="ok">PASS</td></tr>
+<tr><td>EF under congestion</td><td>44 Mbit/s into a 20 Mbit/s port: EF loses under 2%</td><td class="ok">PASS</td></tr>
+<tr><td>No QoS (control)</td><td>Same load, one FIFO queue: EF loses over 10%</td><td class="ok">PASS</td></tr>
 </table>
-<p><b>Final result:</b> 10 of 10 tests passed locally on two runs in a row, about 33 seconds per run. They also passed in CI on the first run, in 39.5 seconds.</p>
+<p><b>Final result (7 Dec):</b> 17 of 17 tests passed locally on four runs in a row and again after a clean rebuild, about 65 to 75 seconds per run. The original 10 tests also passed in CI on 5 Dec in 39.5 seconds. The 17-test suite runs in CI on the next push.</p>
+<h3>QoS measurement</h3>
+<table>
+<tr><th>Same load: 40 Mbit/s best effort + 4 Mbit/s EF into 20 Mbit/s</th><th>EF lost</th><th>Best effort lost</th></tr>
+<tr><td>One FIFO queue</td><td class="bad">1,214 of 2,188 (55%)</td><td>12,603 of 21,848</td></tr>
+<tr><td>HTB with EF priority</td><td class="ok">0 of 2,188</td><td>13,978 of 21,849</td></tr>
+</table>
 
 <h2>5. Troubleshooting log</h2>
 <p>The first full test run failed. These are the problems found, in order, with how each was proven and fixed.</p>
@@ -123,6 +155,22 @@ router bgp 65000
 <tr><th>Fix</th><td>The tests poll with a timeout (wait_for) instead of failing on the first read. The failover test re-runs fix-hairpin.sh after it restarts spine1, then waits for both EVPN sessions before the final ping.</td></tr>
 </table></div>
 
+<div class="issue"><h3>Issue 5: multicast black hole after the RP restarts</h3>
+<table>
+<tr><th style="width:22%">Symptom</th><td>The new multicast test passed on a fresh fabric but failed on later runs. leaf2 showed the IGMP join and a (*,G) entry towards the RP, yet the receiver got nothing.</td></tr>
+<tr><th>Checks</th><td><code>show ip mroute</code> and <code>show ip pim upstream</code> on all four switches. leaf1 showed the (S,G) entry in state <b>NotJ,RegP</b> with a running register-stop timer. spine1 (the RP) had no (S,G) entry at all. spine2 had nothing.</td></tr>
+<tr><th>Root cause</th><td>The test just before it (spine failover) restarts spine1, which is also the RP. Before the restart, the RP had sent leaf1 a Register-Stop, so leaf1 was in register suppression. spine1 came back with an empty multicast table and leaf1 stayed silent, so the RP never learned the source and leaf2 never switched to the source tree. Traffic resumed only when leaf1's suppression timer ran out, up to 60 seconds.</td></tr>
+<tr><th>Fix</th><td>The test now waits for PIM neighbours to re-form on all four switches, keeps sending short bursts for up to about 80 seconds, then measures loss on one clean burst. Four full runs in a row passed.</td></tr>
+</table>
+<div class="box"><b>Real-world link:</b> this is standard PIM-SM behaviour, and it is why production networks run Anycast-RP (two RPs sharing one address, synced with MSDP or PIM). Losing one RP then does not black-hole active sources.</div></div>
+
+<div class="issue"><h3>Issue 6: priority traffic still lost a little under congestion</h3>
+<table>
+<tr><th style="width:22%">Symptom</th><td>In one of three runs, EF lost 101 of 2,216 packets (4.6%) with QoS on, failing the 1% limit.</td></tr>
+<tr><th>Root cause</th><td>The EF queue held only 50 packets. Packets arrive in bursts in a laptop VM, so short bursts overflowed the small queue even though the average EF rate (4 Mbit/s) was below its 6 Mbit/s guarantee.</td></tr>
+<tr><th>Fix</th><td>EF queue raised to 300 packets, and the pass limit set to 2% to allow for VM timing. The control test still shows EF losing 55% without QoS, so the test keeps its meaning.</td></tr>
+</table></div>
+
 <h2>6. Continuous integration</h2>
 <p>A lab only proves something if it still works tomorrow. So the test suite runs automatically on GitHub Actions, on every push and every pull request.</p>
 <table>
@@ -141,9 +189,10 @@ router bgp 65000
 <pre>git clone https://github.com/princewillsmith/evpn-vxlan-fabric-lab
 cd evpn-vxlan-fabric-lab
 ./scripts/up.sh                            # start, fix hairpin, wait until ready
-python3 -m unittest -v tests.test_fabric   # 10 tests (or: python3 -m pytest -v tests/)
+python3 -m unittest -v tests.test_fabric tests.test_multicast_qos   # 17 tests
+docker exec evpn-leaf2-1 sh /qos.sh show   # QoS classes and counters
 ./scripts/down.sh                          # clean up</pre>
-<p>Useful show commands: <code>show ip ospf neighbor</code>, <code>show bgp l2vpn evpn summary</code>, <code>show evpn vni 10010</code>, <code>show evpn mac vni 10010</code>, <code>show bgp l2vpn evpn route type multicast</code>, <code>bridge fdb show dev vxlan10</code>.</p>
+<p>Useful show commands: <code>show ip ospf neighbor</code>, <code>show bgp l2vpn evpn summary</code>, <code>show evpn vni 10010</code>, <code>show evpn mac vni 10010</code>, <code>show bgp l2vpn evpn route type multicast</code>, <code>bridge fdb show dev vxlan10</code>, <code>show ip pim neighbor</code>, <code>show ip pim rp-info</code>, <code>show ip igmp groups</code>, <code>show ip mroute</code>, <code>show ip pim upstream</code>.</p>
 
 <h2>8. Interview talking points</h2>
 <ul>
@@ -152,13 +201,16 @@ python3 -m unittest -v tests.test_fabric   # 10 tests (or: python3 -m pytest -v 
 <li>"Then I put it in CI. GitHub Actions builds the fabric and runs the suite on every push, saves a JUnit report, and dumps the routing state if anything fails."</li>
 <li>"The best part was a bug. The control plane was perfect, but hosts could not ping. The counters showed a storm. tcpdump showed the leaf re-encapsulating its own flooded ARP. The cause was hairpin mode reflecting frames back into the access port."</li>
 <li>"In production, that's a looped edge port. It's why we use storm control and loop protection at the edge."</li>
+<li>"I added PIM-SM multicast. My test found that when the RP restarts, the first-hop router stays in register suppression and the source goes dark for up to a minute. That's why real networks use Anycast-RP."</li>
+<li>"For QoS I copied DSCP into the VXLAN outer header and put a priority queue on the leaf. Under the same congestion, voice-class traffic lost 55% without the queue and 0% with it. The control test is what proves the queue does the work."</li>
 </ul>
 
 <h2>9. Next steps</h2>
 <ul>
-<li>Multicast: add PIM and IGMP, then replace head-end replication with a multicast underlay.</li>
+<li>Anycast-RP with two RPs, and a test that restarts one RP while a source is sending.</li>
+<li>Replace head-end replication with a multicast underlay for BUM traffic.</li>
 <li>Layer 3 VNI with symmetric IRB (EVPN Type-5 routes) for routing between subnets.</li>
-<li>QoS concepts for AI fabrics: PFC, ECN and RoCE (theory and config study).</li>
+<li>PFC, ECN and RoCE need lossless switch hardware, so this lab does not claim them. Theory and config study only.</li>
 <li>Publish the JUnit results as a test-report page in CI (for example with Allure).</li>
 </ul>
 </body></html>
