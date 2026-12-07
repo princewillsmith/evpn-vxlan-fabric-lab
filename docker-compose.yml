@@ -1,5 +1,7 @@
 # EVPN/VXLAN leaf-spine fabric: 2 spines, 2 leaves (VTEPs), 2 hosts.
 # Underlay: OSPF area 0. Overlay: iBGP EVPN, spines are route reflectors.
+# Multicast: PIM-SM on the routed segments mc1/mc2, RP = spine1 loopback.
+# QoS: DSCP copied to the VXLAN outer header, HTB priority queue on leaf egress.
 x-frr: &frr
   image: quay.io/frrouting/frr:10.1.1
   cap_add: [NET_ADMIN, NET_RAW, SYS_ADMIN]
@@ -9,6 +11,7 @@ x-frr: &frr
   volumes:
     - ./scripts/frr-start.sh:/frr-start.sh:ro
     - ./configs/daemons:/etc/frr/daemons:ro
+    - ./scripts/qos.sh:/qos.sh:ro
   entrypoint: ["/bin/sh", "/frr-start.sh"]
 
 x-host: &host
@@ -37,19 +40,21 @@ services:
   leaf1:
     <<: *frr
     hostname: leaf1
-    environment: {ROLE: leaf, LO: 10.0.0.11, ACCESS_NET: 172.31.1.}
+    environment: {ROLE: leaf, LO: 10.0.0.11, ACCESS_NET: 172.31.1., MC_NET: 172.32.1.}
     networks:
       s1l1: {ipv4_address: 172.30.11.3}
       s2l1: {ipv4_address: 172.30.21.3}
       acc1: {ipv4_address: 172.31.1.3}
+      mc1: {ipv4_address: 172.32.1.2}
   leaf2:
     <<: *frr
     hostname: leaf2
-    environment: {ROLE: leaf, LO: 10.0.0.12, ACCESS_NET: 172.31.2.}
+    environment: {ROLE: leaf, LO: 10.0.0.12, ACCESS_NET: 172.31.2., MC_NET: 172.32.2.}
     networks:
       s1l2: {ipv4_address: 172.30.12.3}
       s2l2: {ipv4_address: 172.30.22.3}
       acc2: {ipv4_address: 172.31.2.3}
+      mc2: {ipv4_address: 172.32.2.2}
   host1:
     <<: *host
     hostname: host1
@@ -62,6 +67,19 @@ services:
     environment: {HOST_IP: 10.10.10.102/24}
     networks:
       acc2: {ipv4_address: 172.31.2.4}
+  # Multicast sender behind leaf1 and receiver behind leaf2 (routed, not VXLAN)
+  mcsrc:
+    <<: *host
+    hostname: mcsrc
+    environment: {GW: 172.32.1.2}
+    networks:
+      mc1: {ipv4_address: 172.32.1.10}
+  mcrcv:
+    <<: *host
+    hostname: mcrcv
+    environment: {GW: 172.32.2.2}
+    networks:
+      mc2: {ipv4_address: 172.32.2.10}
 
 networks:
   s1l1: {ipam: {config: [{subnet: 172.30.11.0/29}]}}
@@ -70,3 +88,5 @@ networks:
   s2l2: {ipam: {config: [{subnet: 172.30.22.0/29}]}}
   acc1: {ipam: {config: [{subnet: 172.31.1.0/29}]}}
   acc2: {ipam: {config: [{subnet: 172.31.2.0/29}]}}
+  mc1: {ipam: {config: [{subnet: 172.32.1.0/24}]}}
+  mc2: {ipam: {config: [{subnet: 172.32.2.0/24}]}}

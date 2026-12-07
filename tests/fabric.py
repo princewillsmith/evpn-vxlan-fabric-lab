@@ -43,3 +43,18 @@ def wait_for(fn, timeout=60, interval=1):
 def compose(*args):
     subprocess.run(["docker", "compose", "-p", PROJECT, *args], check=True,
                    capture_output=True, text=True)
+
+
+def sh_bg(node, cmd):
+    """Start a command in the background inside a lab container."""
+    subprocess.run(["docker", "exec", "-d", f"{PROJECT}-{node}-1", "sh", "-c", cmd], check=True)
+
+
+def iperf_lost_total(text):
+    """Return (lost, total) datagrams from the last iperf2 UDP report line."""
+    import re
+    hits = re.findall(r"(\d+)/\s*(\d+)\s+\(", text)
+    if not hits:
+        raise ValueError("no iperf loss report found:\n" + text)
+    lost, total = hits[-1]
+    return int(lost), int(total)

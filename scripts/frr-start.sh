@@ -5,11 +5,13 @@ set -e
 VNI=10010
 ip addr add "$LO/32" dev lo 2>/dev/null || true
 ACCESS_IF=""
+MC_IF=""
 FABRIC_IFS=""
 for ifc in $(ls /sys/class/net | grep '^eth'); do
   addr=$(ip -4 -o addr show dev "$ifc" | awk '{print $4}')
   case "$addr" in
     ${ACCESS_NET:-none}*) ACCESS_IF=$ifc ;;
+    ${MC_NET:-none}*) MC_IF=$ifc ;;
     172.30.*) FABRIC_IFS="$FABRIC_IFS $ifc" ;;
   esac
 done
@@ -19,7 +21,8 @@ if [ "$ROLE" = leaf ]; then
   ip addr flush dev "$ACCESS_IF"
   ip link add br10 type bridge
   ip link set br10 addrgenmode none
-  ip link add vxlan10 type vxlan id $VNI local "$LO" dstport 4789 nolearning
+  # tos inherit: copy the inner DSCP into the outer header so the underlay can see it
+  ip link add vxlan10 type vxlan id $VNI local "$LO" dstport 4789 nolearning tos inherit
   ip link set vxlan10 master br10 addrgenmode none
   ip link set vxlan10 type bridge_slave neigh_suppress off learning off
   ip link set "$ACCESS_IF" master br10
@@ -36,11 +39,24 @@ C=/etc/frr/frr.conf
     echo " ip ospf network point-to-point"
     echo " ip ospf hello-interval 1"
     echo " ip ospf dead-interval 3"
+    echo " ip pim"
   done
+  # Loopback in PIM so spine1 can act as the RP at 10.0.0.1
+  echo "interface lo"
+  echo " ip pim"
+  if [ -n "$MC_IF" ]; then
+    # Routed multicast segment: PIM towards the fabric, IGMP towards receivers
+    echo "interface $MC_IF"
+    echo " ip ospf passive"
+    echo " ip pim"
+    echo " ip igmp"
+  fi
+  echo "ip pim rp 10.0.0.1 239.0.0.0/8"
   echo "router ospf"
   echo " ospf router-id $LO"
   echo " network $LO/32 area 0"
   echo " network 172.30.0.0/16 area 0"
+  echo " network 172.32.0.0/16 area 0"
   echo "router bgp 65000"
   echo " bgp router-id $LO"
   echo " no bgp default ipv4-unicast"
@@ -62,5 +78,6 @@ C=/etc/frr/frr.conf
   echo " exit-address-family"
 } > $C
 chown frr:frr $C 2>/dev/null || true
+touch /etc/frr/vtysh.conf  # silences a harmless vtysh warning
 /usr/lib/frr/frrinit.sh start
 exec tail -f /dev/null
